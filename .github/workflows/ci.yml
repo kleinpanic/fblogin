@@ -12,13 +12,14 @@ jobs:
   build:
     name: build (${{ matrix.cc }}, ${{ matrix.systemd }})
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         cc: [gcc, clang]
         systemd: [with-libsystemd, without-libsystemd]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install build dependencies
         run: |
           sudo apt-get update -qq
@@ -39,8 +40,9 @@ jobs:
 
   lint:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Install linters
         run: |
           sudo apt-get update -qq
