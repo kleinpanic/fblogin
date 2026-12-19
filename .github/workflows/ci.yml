@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.cc }}, ${{ matrix.systemd }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        cc: [gcc, clang]
+        systemd: [with-libsystemd, without-libsystemd]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential clang pkg-config libpam0g-dev libsystemd-dev
+      - name: Build with warnings as errors
+        run: |
+          extra=()
+          if [ "${{ matrix.systemd }}" = without-libsystemd ]; then
+            extra=(SYSTEMD_CFLAGS= SYSTEMD_LIBS=)
+          fi
+          make CC=${{ matrix.cc }} CFLAGS="-Wall -Wextra -Wpedantic -Werror -O2" "${extra[@]}"
+      # Only the non-interactive flags: never run fblogin as a login manager in CI.
+      - name: Smoke test (--version / --help)
+        run: |
+          ./fblogin --version
+          ./fblogin --help
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install linters
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends shellcheck groff-base
+      - name: bash -n
+        run: bash -n setup.sh
+      - name: shellcheck
+        run: shellcheck setup.sh
+      - name: Man page
+        run: groff -man -ww -z man/fblogin.1

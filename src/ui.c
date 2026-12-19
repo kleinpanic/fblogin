@@ -107,7 +107,8 @@ static void ui_draw_base(framebuffer_t *fb, int base_offset_y) {
     else fb_clear(fb, COLOR_BG);
 
     char hostname[128] = {0};
-    (void)gethostname(hostname, sizeof(hostname));
+    /* leave room for the NUL: gethostname() need not terminate a truncated name */
+    (void)gethostname(hostname, sizeof(hostname) - 1);
 
     char title[256];
     snprintf(title, sizeof(title), "Login for %s", hostname[0] ? hostname : "localhost");

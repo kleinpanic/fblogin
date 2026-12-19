@@ -11,9 +11,22 @@ typedef struct conv_ctx_s {
     const pam_ui_t *ui;       /* may be NULL */
 } conv_ctx_t;
 
+/* Wipe and free a partially built response array (responses may hold the password). */
+static void free_responses(struct pam_response *r, int n) {
+    if (!r) return;
+    for (int i = 0; i < n; i++) {
+        if (r[i].resp) {
+            explicit_bzero(r[i].resp, strlen(r[i].resp));
+            free(r[i].resp);
+        }
+    }
+    free(r);
+}
+
 static int conv_fn(int num_msg, const struct pam_message **msg,
                    struct pam_response **resp, void *appdata_ptr) {
-    if (num_msg <= 0) return PAM_CONV_ERR;
+    if (num_msg <= 0 || num_msg > PAM_MAX_NUM_MSG || !msg || !resp) return PAM_CONV_ERR;
+    *resp = NULL;
     struct pam_response *r = calloc((size_t)num_msg, sizeof(*r));
     if (!r) return PAM_BUF_ERR;
 
@@ -26,7 +39,11 @@ static int conv_fn(int num_msg, const struct pam_message **msg,
             case PAM_PROMPT_ECHO_OFF:
             case PAM_PROMPT_ECHO_ON: {
                 const char *ans = (password && *password) ? password : "";
-                r[i].resp = strdup(ans ? ans : "");
+                r[i].resp = strdup(ans);
+                if (!r[i].resp) {
+                    free_responses(r, num_msg);
+                    return PAM_BUF_ERR;
+                }
                 r[i].resp_retcode = 0;
                 break;
             }
@@ -41,7 +58,7 @@ static int conv_fn(int num_msg, const struct pam_message **msg,
                 r[i].resp_retcode = 0;
                 break;
             default:
-                free(r);
+                free_responses(r, num_msg);
                 return PAM_CONV_ERR;
         }
     }
@@ -49,8 +66,9 @@ static int conv_fn(int num_msg, const struct pam_message **msg,
     return PAM_SUCCESS;
 }
 
-static void set_item_if(pam_handle_t *pamh, int item_type, const char *val) {
-    if (val && *val) (void)pam_set_item(pamh, item_type, (const void *)val);
+static int set_item_if(pam_handle_t *pamh, int item_type, const char *val) {
+    if (val && *val) return pam_set_item(pamh, item_type, (const void *)val);
+    return PAM_SUCCESS;
 }
 
 static void set_env_if(pam_handle_t *pamh, const char *k, const char *v) {
@@ -83,8 +101,10 @@ int pam_begin(const char *service,
     int rc = pam_start(service, username, &conv, &pamh);
     if (rc != PAM_SUCCESS) goto fail;
 
-    set_item_if(pamh, PAM_TTY, tty_opt);
-    set_item_if(pamh, PAM_XDISPLAY, xdisplay_opt);
+    rc = set_item_if(pamh, PAM_TTY, tty_opt);
+    if (rc != PAM_SUCCESS) goto fail;
+    rc = set_item_if(pamh, PAM_XDISPLAY, xdisplay_opt);
+    if (rc != PAM_SUCCESS) goto fail;
 
     rc = pam_authenticate(pamh, 0);
     if (rc != PAM_SUCCESS) goto fail;
@@ -137,8 +157,10 @@ int pam_open_greeter_session(const char *service,
     int rc = pam_start(service, uname, &conv, &pamh);
     if (rc != PAM_SUCCESS) goto fail;
 
-    set_item_if(pamh, PAM_TTY, tty_opt);
-    set_item_if(pamh, PAM_XDISPLAY, xdisplay_opt);
+    rc = set_item_if(pamh, PAM_TTY, tty_opt);
+    if (rc != PAM_SUCCESS) goto fail;
+    rc = set_item_if(pamh, PAM_XDISPLAY, xdisplay_opt);
+    if (rc != PAM_SUCCESS) goto fail;
 
     /* Set greeter class + seat/vtnr via PAM env so pam_systemd can see it. */
     set_env_if(pamh, "XDG_SESSION_CLASS", "greeter");

@@ -183,13 +183,16 @@ fblogin integrates the aforementioned technologies into a cohesive login system.
 ### 5.1 Overall Architecture and Authentication Flow
 
 - **Startup:**  
-  fblogin is designed to be launched (e.g., via a systemd override on tty1) as a root process that manages user login.
-  
+  fblogin is started as root by the `fblogin@.service` systemd unit on a virtual terminal (normally `fblogin@tty1.service`, which conflicts with `getty@tty1.service`). The binary is installed setuid root; it refuses to run if stdin is not a TTY or its effective UID is not 0.
+
+- **Greeter session:**  
+  A child process (the "greeter keeper") opens a PAM session with `XDG_SESSION_CLASS=greeter`, `XDG_SEAT=seat0` and `XDG_VTNR` and holds it until a user logs in; it is restarted when the user's shell exits.
+
 - **Authentication Flow:**  
-  1. **Input Phase:** The program switches the terminal into raw mode and captures username and password keystrokes.
-  2. **Fingerprint Verification:** If fprintd is available and fingerprints are enrolled, the program attempts biometric authentication.
-  3. **PAM Verification:** Failing fingerprint authentication (or if not available), the program invokes PAM (via `pam_start()`, `pam_authenticate()`, and `pam_acct_mgmt()`) to verify the user’s credentials.
-  4. **Session Transition:** Upon successful authentication, the program cleans up and switches the process user ID (via setuid, setgid, initgroups) and finally execs the user’s shell.
+  1. **Input Phase:** The terminal is switched to raw mode (termios) and keystrokes fill the username and password fields; `poll(2)` also watches a self-pipe so signals wake the loop.
+  2. **Fingerprint Verification:** If the password field is empty when Enter is pressed and fingerprint support is on, fblogin runs the PAM stack with an empty password. `pam_fprintd` in `/etc/pam.d/fblogin` does the actual fingerprint check; fblogin does not run fprintd tools itself.
+  3. **PAM Verification:** Otherwise (or after a failed fingerprint attempt) fblogin calls `pam_authenticate()`, `pam_acct_mgmt()` (plus `pam_chauthtok()` for an expired password), `pam_setcred()` and `pam_open_session()` with the typed password, then wipes the password buffer.
+  4. **Session Transition:** A child exports the PAM environment, calls `setsid()`, takes the TTY as its controlling terminal, resets the signals the greeter ignores, drops to the user (`initgroups`, `setgid`, `setuid`), changes to the home directory and `execl()`s the user's shell as a login shell. The parent waits, then closes the PAM session and redraws the greeter.
 
 ### 5.2 System Calls and Kernel Interactions
 
@@ -197,10 +200,10 @@ fblogin integrates the aforementioned technologies into a cohesive login system.
   fblogin uses termios to configure the terminal and read input character-by-character.
   
 - **Framebuffer:**  
-  The program opens `/dev/fb0`, uses `mmap` to map video memory, and renders the UI using pixel operations. It forces updates with `msync` and `ioctl(FBIOPAN_DISPLAY)`.
+  The program opens `/dev/fb0` (close-on-exec), uses `mmap` to map video memory, and renders the UI using pixel operations at 16 or 32 bpp. It forces updates with `msync` and `ioctl(FBIOPAN_DISPLAY)`.
   
 - **Process Management:**  
-  For fingerprint authentication, the program forks and uses exec to run fprintd utilities. On successful authentication, it calls setsid, setuid, setgid, and execv to switch sessions.
+  `fork()` is used for the greeter keeper and for the user's shell. Descriptors the greeter owns (framebuffer, self-pipe, log file) are close-on-exec so the user's shell does not inherit them.
 
 ### 5.3 UI Rendering and Aesthetic Integration
 
@@ -223,6 +226,9 @@ fblogin integrates the aforementioned technologies into a cohesive login system.
   
 - **Error Handling:**  
   The program uses fallback strategies (e.g., falling back to password authentication if fingerprint verification fails) and signal handling to restart the login prompt when necessary.
+
+- **Log files:**  
+  Debug logs in `/tmp` or the user's home are opened with `O_NOFOLLOW` and checked with `fstat()` (regular file, one link, owned by root or the user) before root writes to or `fchown()`s them.
 
 ---
 
@@ -267,6 +273,6 @@ This document has provided a comprehensive technical overview of PAM authenticat
 - Linux Kernel Documentation on fbdev and DRM/KMS  
 - The Linux Programmer’s Manual (mmap(2), ioctl(2), termios(3))  
 - font8x8 Basic Font Repository Documentation  
-- systemd and getty@tty1.service Drop-In Override Documentation
+- systemd.exec(5), systemd-logind.service(8) and pam_systemd(8)
 
 

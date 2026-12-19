@@ -34,7 +34,7 @@ int fb_init(framebuffer_t *fb, const char *fbdev) {
     memset(fb, 0, sizeof(*fb));
 
     const char *dev = fbdev ? fbdev : "/dev/fb0";
-    fb->fb_fd = open(dev, O_RDWR);
+    fb->fb_fd = open(dev, O_RDWR | O_CLOEXEC); /* never hand the framebuffer to the user's shell */
     if (fb->fb_fd < 0) return -1;
 
     struct fb_fix_screeninfo finfo;
@@ -121,6 +121,7 @@ void fb_draw_text8x8(framebuffer_t *fb, int x, int y, const char *s, uint32_t ar
     int dx = x;
     for (; *s; ++s) {
         unsigned char uc = (unsigned char)*s;
+        if (uc >= 128) uc = '?'; /* font table has 128 glyphs (ASCII only) */
         const unsigned char *glyph = (const unsigned char*)(const void*)font8x8_basic[uc];
 
         for (int row = 0; row < 8; ++row) {
@@ -143,6 +144,7 @@ void fb_draw_text(framebuffer_t *fb, int x, int y, const char *s, uint32_t argb)
 
     for (; *s; ++s) {
         unsigned char uc = (unsigned char)*s;
+        if (uc >= 128) uc = '?'; /* font table has 128 glyphs (ASCII only) */
         const unsigned char *glyph = (const unsigned char*)(const void*)font8x8_basic[uc];
 
         for (int row = 0; row < 8; ++row) {
