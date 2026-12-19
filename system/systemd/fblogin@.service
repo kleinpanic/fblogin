@@ -7,8 +7,6 @@ Conflicts=getty@%i.service
 ConditionPathExists=/dev/%I
 
 [Service]
-Environment=FBLOGIN_DEBUG=1
-Environment=FBLOGIN_LOG_FILE=/var/log/fblogin/fblogin.log
 # Bind to a real TTY
 TTYPath=/dev/%I
 TTYReset=yes
@@ -18,9 +16,11 @@ StandardOutput=tty
 StandardError=tty
 
 # Program does PAM (auth + session) itself; do NOT set PAMName here.
-# Production defaults (no debug spam; strict PAM session)
+# Production default: debug off. A drop-in with FBLOGIN_DEBUG=1 turns logging on;
+# it then goes to FBLOGIN_LOG_FILE. (Strict PAM sessions are a build-time
+# setting, FBLOGIN_STRICT_SESSION in include/config.h, not an env variable.)
 Environment=FBLOGIN_DEBUG=0
-Environment=FBLOGIN_STRICT_SESSION=1
+Environment=FBLOGIN_LOG_FILE=/var/log/fblogin/fblogin.log
 # Optional: enable matrix background by flipping to 1
 # Environment=FBLOGIN_CMATRIX=1
 

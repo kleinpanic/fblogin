@@ -27,7 +27,8 @@ ASCII
 need_root() {
   if [[ $EUID -ne 0 ]]; then
     echo "Re-running with sudo..."
-    exec sudo -E "$0" "$@"
+    # no -E: don't carry the invoking user's environment into a root script
+    exec sudo "$0" "$@"
   fi
 }
 
@@ -67,7 +68,8 @@ build_as_user() {
   # Build as $ME to keep artifacts owned by developer account
   if [[ -n "${SUDO_USER:-}" ]]; then
     BOX "Building as $ME"
-    su - "$ME" -c "cd '$PROJECT_ROOT' && make -j$(nproc)"
+    # pass the path as an argument, not inside a shell string (quotes in the path broke/injected)
+    sudo -u "$ME" -H make -C "$PROJECT_ROOT" -j"$(nproc)"
   else
     BOX "Building as $USER"
     make -C "$PROJECT_ROOT" -j"$(nproc)"
@@ -114,9 +116,10 @@ OVR
 }
 
 disable_gettys() {
-  BOX "Disabling conflicting gettys (tty1/tty2)"
+  # Only tty1 conflicts with fblogin. tty2 keeps its getty as a recovery console
+  # in case fblogin can't start (e.g. no /dev/fb0).
+  BOX "Disabling conflicting getty (tty1)"
   systemctl disable --now getty@tty1.service 2>/dev/null || true
-  systemctl disable --now getty@tty2.service 2>/dev/null || true
 }
 
 enable_fblogin() {

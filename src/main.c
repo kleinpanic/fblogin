@@ -44,6 +44,23 @@ static int  g_log_forced = 0;
 static char g_log_forced_path[512] = {0};
 static void log_reopen_if_forced(void);
 
+/* Open a log file for appending as root without following a symlink, and refuse
+ * anything that is not a regular, singly linked file owned by root or `owner`.
+ * Paths under /tmp and $HOME are writable by other users, so a plain open() as
+ * root could be redirected onto a system file (and then fchown()ed to the user). */
+static int open_log_fd(const char *path, mode_t mode, uid_t owner) {
+    int fd = open(path, O_WRONLY|O_APPEND|O_CREAT|O_NOFOLLOW|O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+        (st.st_uid != 0 && st.st_uid != owner)) {
+        close(fd);
+        errno = EPERM;
+        return -1;
+    }
+    return fd;
+}
+
 static void ts_now(char *buf, size_t n) {
 #if FBLOGIN_LOG_TIMESTAMP
     struct timespec ts;
@@ -77,7 +94,7 @@ static void log_reopen_if_forced(void) {
     FILE *old = g_log;
     g_log = NULL;
     if (old) fclose(old);
-    int fd = open(g_log_forced_path, O_CREAT|O_APPEND|O_WRONLY, 0640);
+    int fd = open(g_log_forced_path, O_CREAT|O_APPEND|O_WRONLY|O_CLOEXEC, 0640);
     if (fd < 0) { g_log = old; return; }
     FILE *nf = fdopen(fd, "a");
     if (!nf) { close(fd); g_log = old; return; }
@@ -87,7 +104,7 @@ static void log_reopen_if_forced(void) {
 /* open an explicit path for logging (used by forced global log mode) */
 static void log_open_path(const char *path) {
     if (!debug_enabled || g_log || !path || !*path) return;
-    int fd = open(path, O_CREAT|O_APPEND|O_WRONLY, 0640);
+    int fd = open(path, O_CREAT|O_APPEND|O_WRONLY|O_CLOEXEC, 0640);
     if (fd < 0) return;
     FILE *nf = fdopen(fd, "a");
     if (!nf) { close(fd); return; }
@@ -104,7 +121,10 @@ static void log_open_preuser(void) {
         /* fall back to tmp if forced failed */
     }
     snprintf(g_log_path, sizeof(g_log_path), "/tmp/fblogin-%ld.log", (long)getpid());
-    g_log = fopen(g_log_path, "a");
+    int fd = open_log_fd(g_log_path, 0600, geteuid());
+    if (fd < 0) return;
+    g_log = fdopen(fd, "a");
+    if (!g_log) { close(fd); return; }
     if (g_log) dlog("=== fblogin %s (pre-user) pid=%ld ===", FBLOGIN_VERSION, (long)getpid());
 }
 
@@ -121,14 +141,15 @@ static void log_switch_to_user(const char *user) {
 
     char path[512];
     snprintf(path, sizeof(path), "%s/.fblogin.log", pw->pw_dir);
-    int fd = open(path, O_CREAT|O_APPEND|O_WRONLY, 0600);
+    int fd = open_log_fd(path, 0600, pw->pw_uid);
     if (fd < 0) {
         dlog("open(%s): %s; fallback to /tmp", path, strerror(errno));
         snprintf(path, sizeof(path), "/tmp/fblogin-%s.log", user);
-        fd = open(path, O_CREAT|O_APPEND|O_WRONLY, 0600);
+        fd = open_log_fd(path, 0600, pw->pw_uid);
         if (fd < 0) { dlog("fallback open(%s): %s", path, strerror(errno)); return; }
     }
-    if (geteuid() == 0) (void)fchown(fd, pw->pw_uid, pw->pw_gid);
+    if (geteuid() == 0 && fchown(fd, pw->pw_uid, pw->pw_gid) != 0)
+        dlog("fchown(%s): %s", path, strerror(errno));
 
     FILE *nf = fdopen(fd, "a");
     if (!nf) { close(fd); dlog("fdopen: %s", strerror(errno)); return; }
@@ -141,22 +162,34 @@ static void log_switch_to_user(const char *user) {
 
 /* ---------- signals ---------- */
 static volatile sig_atomic_t stop_flag = 0;
-/* self-pipe used to wake the poll loop on SIGTERM */
+static volatile sig_atomic_t reopen_flag = 0;
+/* self-pipe used to wake the poll loop on SIGTERM/SIGUSR1 */
 static int s_stop_pipe[2] = { -1, -1 };
-static void on_sigterm(int s){
-    (void)s;
-    stop_flag = 1;
+static void wake_main_loop(void) {
     if (s_stop_pipe[1] >= 0) {
+        int saved = errno;
         /* async-signal-safe */
         ssize_t _ = write(s_stop_pipe[1], "x", 1);
         (void)_;
+        errno = saved;
     }
+}
+static void on_sigterm(int s){
+    (void)s;
+    stop_flag = 1;
+    wake_main_loop();
+}
+/* SIGUSR1: only set a flag here; the log is reopened from the main loop,
+   because fclose()/fopen() are not async-signal-safe. */
+static void on_sigusr1(int s){
+    (void)s;
+    reopen_flag = 1;
+    wake_main_loop();
 }
 
 static int setup_stop_pipe(void) {
-    if (pipe(s_stop_pipe) != 0) return -1;
-    (void)fcntl(s_stop_pipe[0], F_SETFL, O_NONBLOCK);
-    (void)fcntl(s_stop_pipe[1], F_SETFL, O_NONBLOCK);
+    /* O_CLOEXEC: the user's login shell must not inherit these fds */
+    if (pipe2(s_stop_pipe, O_CLOEXEC | O_NONBLOCK) != 0) return -1;
     return 0;
 }
 
@@ -183,7 +216,9 @@ static void install_signal_handlers(void) {
     /* SIGUSR1 from logrotate -> reopen forced log file */
     struct sigaction hup;
     memset(&hup, 0, sizeof(hup));
-    hup.sa_handler = (void (*)(int))log_reopen_if_forced;
+    sigemptyset(&hup.sa_mask);
+    hup.sa_handler = on_sigusr1;
+    hup.sa_flags = SA_RESTART; /* the self-pipe wakes poll(); don't break PAM calls */
     sigaction(SIGUSR1, &hup, NULL);
 }
 
@@ -287,11 +322,22 @@ static int run_login_shell_on_tty(const char *user, const char *tty_path, pam_se
     struct passwd *pw = getpwnam(user);
     if (!pw) return -1;
 
-    pam_export_env(ps);
-
     pid_t pid = fork();
     if (pid < 0) return -1;
     if (pid == 0) {
+        /* Export the PAM env only in the child, so one user's session variables
+           never stay in the long-running greeter and leak into the next login. */
+        pam_export_env(ps);
+        /* The greeter ignores ^C/^Z/^\; ignored dispositions survive exec, so
+           restore defaults for the user's shell and clear the signal mask. */
+        signal(SIGINT,  SIG_DFL);
+        signal(SIGQUIT, SIG_DFL);
+        signal(SIGTSTP, SIG_DFL);
+        {
+            sigset_t none;
+            sigemptyset(&none);
+            (void)sigprocmask(SIG_SETMASK, &none, NULL);
+        }
         (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
         setsid();
         int tfd = open(tty_path ? tty_path : "/dev/tty1", O_RDWR|O_CLOEXEC);
@@ -306,6 +352,7 @@ static int run_login_shell_on_tty(const char *user, const char *tty_path, pam_se
         if (initgroups(pw->pw_name, pw->pw_gid) != 0) _exit(125);
         if (setgid(pw->pw_gid) != 0) _exit(126);
         if (setuid(pw->pw_uid) != 0) _exit(127);
+        if (chdir(pw->pw_dir) != 0 && chdir("/") != 0) _exit(130);
 
         const char *shell = (pw->pw_shell && *pw->pw_shell) ? pw->pw_shell : "/bin/sh";
         setenv("HOME", pw->pw_dir, 1);
@@ -348,7 +395,7 @@ static int   greeter_keeper_wfd = -1;
 
 static int start_greeter_keeper(const char *service, const char *tty, pam_ui_t *pui) {
     int pfd[2];
-    if (pipe(pfd) != 0) { dlog("pipe(): %s", strerror(errno)); return -1; }
+    if (pipe2(pfd, O_CLOEXEC) != 0) { dlog("pipe(): %s", strerror(errno)); return -1; }
 
     pid_t pid = fork();
     if (pid < 0) { dlog("fork(): %s", strerror(errno)); close(pfd[0]); close(pfd[1]); return -1; }
@@ -558,6 +605,7 @@ int main(int argc, char **argv) {
     enum { FOCUS_USER = 0, FOCUS_PASS = 1 } focus = FOCUS_USER;
 
     while (!stop_flag) {
+        if (reopen_flag) { reopen_flag = 0; log_reopen_if_forced(); }
         ui_draw_login(&fb, user, pass, (focus == FOCUS_PASS));
 
         /* Wait for either keyboard input or a stop request */
@@ -572,10 +620,11 @@ int main(int argc, char **argv) {
             break;
         }
         if (s_stop_pipe[0] >= 0 && (fds[1].revents & POLLIN)) {
-            /* drain pipe, then exit loop */
+            /* drain pipe; exit only on SIGTERM (SIGUSR1 just reopens the log) */
             char buf[64];
             while (read(s_stop_pipe[0], buf, sizeof(buf)) > 0) {}
-            break;
+            if (stop_flag) break;
+            continue;
         }
         if (fds[0].revents & POLLIN) {
             ch = input_getchar();
@@ -586,18 +635,18 @@ int main(int argc, char **argv) {
         if (ch < 0) continue;
 
         if (ch == '\t') { focus = (focus == FOCUS_USER) ? FOCUS_PASS : FOCUS_USER; dlog("TAB -> focus=%s", focus==FOCUS_PASS?"PASS":"USER"); continue; }
-        if (ch == 0x15) { if (focus==FOCUS_PASS){ memset(pass,0,sizeof(pass)); plen=0; dlog("Ctrl-U: clear password"); } else { memset(user,0,sizeof(user)); ulen=0; dlog("Ctrl-U: clear username"); } continue; }
-        if (ch == 0x12) { memset(user,0,sizeof(user)); ulen=0; memset(pass,0,sizeof(pass)); plen=0; focus=FOCUS_USER; dlog("Ctrl-R: reset all"); continue; }
+        if (ch == 0x15) { if (focus==FOCUS_PASS){ explicit_bzero(pass,sizeof(pass)); plen=0; dlog("Ctrl-U: clear password"); } else { memset(user,0,sizeof(user)); ulen=0; dlog("Ctrl-U: clear username"); } continue; }
+        if (ch == 0x12) { memset(user,0,sizeof(user)); ulen=0; explicit_bzero(pass,sizeof(pass)); plen=0; focus=FOCUS_USER; dlog("Ctrl-R: reset all"); continue; }
 
         if (ch == 0x04) { /* Ctrl-D -> restart greeter (do NOT reboot) */
             dlog("Ctrl-D: restart greeter");
-            memset(user,0,sizeof(user)); ulen=0; memset(pass,0,sizeof(pass)); plen=0; focus=FOCUS_USER;
+            memset(user,0,sizeof(user)); ulen=0; explicit_bzero(pass,sizeof(pass)); plen=0; focus=FOCUS_USER;
             ui_draw_login(&fb, user, pass, 0);
             continue;
         }
 
         if (ch == '\n' || ch == '\r') {
-            dlog("Enter on focus=%s, ulen=%zu, plen=%zu", focus==FOCUS_PASS?"PASS":"USER", ulen, plen);
+            dlog("Enter on focus=%s, ulen=%zu, password=%s", focus==FOCUS_PASS?"PASS":"USER", ulen, plen ? "set" : "empty");
 
             if (focus == FOCUS_USER) {
                 if (ulen == 0) { draw_and_pause(&fb, "enter username", 800); continue; }
@@ -648,7 +697,7 @@ int main(int argc, char **argv) {
             dlog("Password auth attempt for user=%s", user);
             pam_session_t ps = (pam_session_t){0};
             int rc = pam_begin("fblogin", user, pass, tty, ":0", &pui, 1, &ps);
-            memset(pass, 0, sizeof(pass)); plen = 0;
+            explicit_bzero(pass, sizeof(pass)); plen = 0;
 
             if (rc != PAM_SUCCESS) {
 #if !FBLOGIN_STRICT_SESSION
@@ -699,6 +748,7 @@ int main(int argc, char **argv) {
         if (ch >= 0x20 && ch <= 0x7E) { if (focus==FOCUS_PASS){ if (plen+1<sizeof(pass)){ pass[plen++]=(char)ch; pass[plen]=0; } } else { if (ulen+1<sizeof(user)){ user[ulen++]=(char)ch; user[ulen]=0; } } }
     }
 
+    explicit_bzero(pass, sizeof(pass));
     (void)input_restore();
     fb_close(&fb);
     if (enable_greeter) stop_greeter_keeper();

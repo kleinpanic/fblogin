@@ -1,135 +1,206 @@
-.TH FBLOGIN 1 "2025-02-25" "fblogin v1.0" "User Login Interface"
+.TH FBLOGIN 1 "2026-12-19" "fblogin 1.0.0" "User Commands"
 .SH NAME
-fblogin \- frame buffer–based graphical login wrapper for Debian systems
-
+fblogin \- framebuffer login greeter for a Linux virtual terminal
 .SH SYNOPSIS
 .B fblogin
-[\fI--cmatrix\fR]
-
+.RB [ \-h | \-\-help ]
+.RB [ \-V | \-\-version ]
+.RB [ \-d | \-\-debug ]
+.RB [ \-\-dev ]
+.RB [ \-\-no\-fp ]
+.RB [ \-\-fp\-max=\fIN\fR ]
+.RB [ \-\-log\-file=\fIPATH\fR ]
 .SH DESCRIPTION
-\fbfblogin\fR is a minimalistic login replacement that operates directly on the Linux
-frame buffer. It provides a visually enhanced login experience for tty1 by combining
-Pluggable Authentication Modules (PAM) based user authentication with optional fingerprint
-verification (via fprintd), direct pixel manipulation of the Linux framebuffer, and a custom
-graphical user interface.
-
-The program is designed to be lightweight and modular, interfacing directly with system
-resources such as the frame buffer (/dev/fb0), termios for raw input, and PAM for secure
-authentication. In addition, fblogin offers an optional animated "cmatrix" background and
-displays a Debian spiral (PFP) graphic as a central visual element.
-
-.SH FRAMEBUFFER AND GRAPHICS
-fblogin uses the Linux framebuffer interface to draw its user interface.  It opens the
-framebuffer device, obtains screen resolution and color depth via FBIOGET_VSCREENINFO,
-and maps the framebuffer memory into its address space using mmap(2). Custom routines are
-provided to clear the screen, render individual pixels, draw filled and outline rectangles,
-and render text using an 8×8 bitmap font scaled by a compile-time factor.  The program also
-forces screen updates via msync(2) and FBIOPAN_DISPLAY to ensure that changes are visible
-on all connected displays.
-
-.SH PAM AUTHENTICATION
-The authentication mechanism in fblogin is based on PAM, which allows for pluggable,
-policy-driven authentication.  fblogin initializes a PAM session using pam_start(3) with the
-service name \fBfblogin\fR and supplies a custom conversation function to pass non-interactive
-password input to the underlying PAM modules. Calls to pam_authenticate(3) and
-pam_acct_mgmt(3) ensure that the user credentials and account status are validated. This
-approach abstracts the authentication details and ensures compliance with system security
-policies.
-
-.SH FPRINTD INTEGRATION
-For systems equipped with fingerprint sensors, fblogin integrates with fprintd, the Linux
-fingerprint daemon.  Upon entering a username, the program invokes \fBfprintd-list\fR to
-determine if any fingerprints are enrolled for the user. If fingerprints are detected, it
-then calls \fBfprintd-verify\fR with the appropriate finger parameter.  A successful
-fingerprint verification bypasses the need for password entry.  If fingerprint authentication
-fails or is unavailable, fblogin gracefully falls back to traditional password verification.
-
-.SH USER INTERFACE
-The user interface of fblogin is constructed entirely in software using direct framebuffer
-access.  The interface comprises:
-.IP "Base UI:"
-A background which can be either static (black) or animated (cmatrix-style) when the
-\fB--cmatrix\fR flag is provided.  The base UI also includes a title—"Login for \fI<hostname>\fR"
-—rendered with a bubble-style outline and a centrally positioned Debian spiral (PFP)
-graphic.
-.IP "Input Fields:"
-Outlined (transparent) rectangular boxes for the username and password are rendered below
-the spiral.  The layout is adjustable via hardcoded vertical offsets, and the text is drawn
-using a scaled 8×8 font.
-.IP "Dynamic Behavior:"
-Special keys (Ctrl‑D, Ctrl‑C, etc.) are trapped to allow for input editing and prompt
-restarting.  The program’s internal state is updated dynamically based on user input.
-
-.SH SYSTEM INTEGRATION
-fblogin is intended to replace the default login prompt on tty1.  In modern systems, this
-is typically managed by systemd via getty@tty1.service.  fblogin is designed to be launched
-via a systemd drop‑in override which replaces the default ExecStart with the fblogin binary.
-Upon successful authentication, the program transitions from the root‐managed login
-environment to the authenticated user’s session by performing a series of system calls
-(setuid, setgid, initgroups, setsid, chdir, and finally execv to launch the user’s shell).
-
-.SH SHORTCOMINGS AND FUTURE IMPROVEMENTS
-While fblogin demonstrates a proof-of-concept for a frame buffer–based login system, it has
-certain limitations:
-.IP 1
-The current cmatrix background is rudimentary and may be improved for smoother animation
-and lower visual distraction.
-.IP 1
-The layout and scaling factors are hardcoded and may not be resolution-independent.
-.IP 1
-The program uses the legacy fbdev interface; future iterations may leverage DRM/KMS for
-more robust display control.
-.IP 1
-Error handling and logging are minimal and could be enhanced for production environments.
-.P
-Future work may address these shortcomings, as well as add additional features such as
-multi-factor authentication, theme support, and dynamic layout adaptation.
-
+.B fblogin
+replaces the getty login prompt on a virtual terminal (normally tty1).
+It draws its screen straight into the Linux framebuffer
+.RI ( /dev/fb0 ,
+16 or 32 bits per pixel) with an 8\(mu8 bitmap font, reads keys from the
+terminal in raw mode, and authenticates with PAM under the service name
+.BR fblogin .
+.PP
+It is meant to be started as root by the
+.B fblogin@.service
+systemd unit (the binary is installed setuid root by
+.BR "make install" ).
+It exits with an error if standard input is not a terminal, if its effective
+UID is not 0, or if the framebuffer cannot be opened.
+.PP
+While the login screen is shown, a child process holds a PAM
+.I greeter
+session (XDG_SESSION_CLASS=greeter, XDG_SEAT=seat0, XDG_VTNR taken from
+the tty name) so that logind sees a greeter on the seat.
+That session is closed just before a user session starts and reopened when
+it ends.
+.SS Login flow
+.IP 1. 3
+Type a user name and press Enter.
+If fingerprint support is enabled and the password field is empty,
+.B fblogin
+runs the PAM stack with an empty password, so a fingerprint module such as
+.B pam_fprintd
+can authenticate the user.
+If that fails, focus moves to the password field.
+.IP 2. 3
+Type the password and press Enter.
+.B fblogin
+calls
+.BR pam_authenticate (3),
+.BR pam_acct_mgmt (3)
+(and
+.BR pam_chauthtok (3)
+if the account says the password has expired),
+.BR pam_setcred (3)
+and
+.BR pam_open_session (3).
+The password buffer is wiped right after the PAM call.
+.IP 3. 3
+On success it forks a child that exports the PAM environment, starts a new
+session with the tty as its controlling terminal, calls
+.BR initgroups (3),
+.BR setgid (2)
+and
+.BR setuid (2),
+changes to the user's home directory, sets HOME, SHELL, USER, LOGNAME (and
+PATH if unset) and executes the user's shell as a login shell.
+.IP 4. 3
+When the shell exits,
+.B fblogin
+closes the PAM session and shows the login screen again.
+.PP
+When built with libsystemd,
+.B fblogin
+refuses to run (exit status 2) if it is already inside a logind session,
+unless developer mode is on; in developer mode it skips the greeter session
+instead.
+.SH OPTIONS
+.TP
+.BR \-h ", " \-\-help
+Print usage and exit.
+.TP
+.BR \-V ", " \-\-version
+Print the version and exit.
+.TP
+.BR \-d ", " \-\-debug
+Enable debug logging (see
+.BR LOGGING ).
+.TP
+.B \-\-dev
+Developer mode: relaxes the "already in a session" check.
+Ignored when running under a systemd unit (INVOCATION_ID set).
+.TP
+.B \-\-no\-fp
+Disable the fingerprint-first attempt.
+.TP
+.BI \-\-fp\-max= N
+Accepted for compatibility (1\-9); it is only written to the debug log.
+The PAM module decides the real number of fingerprint tries.
+.TP
+.BI \-\-log\-file= PATH
+Send all debug logs to
+.I PATH
+and never switch to a per-user log. Implies
+.BR \-\-debug .
+.SH KEYS
+.TP
+.B Tab
+Switch focus between the user name and password fields.
+.TP
+.B Enter
+Submit (see
+.BR "Login flow" ).
+.TP
+.BR Backspace " / " Delete
+Delete the last character of the focused field.
+.TP
+.B Ctrl\-U
+Clear the focused field.
+.TP
+.BR Ctrl\-R " / " Ctrl\-D
+Clear both fields and focus the user name. Ctrl\-D does not reboot.
+.PP
+Only printable ASCII characters are accepted.
+The user name holds up to 63 characters and the password up to 127.
+.SH SIGNALS
+.TP
+.B SIGTERM
+Leave the login loop and exit cleanly.
+.TP
+.B SIGUSR1
+Reopen the forced log file (for logrotate).
+.TP
+.BR SIGINT ", " SIGQUIT ", " SIGTSTP
+Ignored by the greeter; reset to their defaults for the user's shell.
+.SH ENVIRONMENT
+.TP
+.B FBLOGIN_DEBUG=1
+Enable debug logging.
+.TP
+.BI FBLOGIN_LOG_FILE= path
+Forced log file, used only when debug logging is on.
+.TP
+.B FBLOGIN_FINGERPRINT=0
+Disable the fingerprint-first attempt.
+.TP
+.B FBLOGIN_DEV=1
+Developer mode (same as
+.BR \-\-dev ).
+.TP
+.B FBLOGIN_CMATRIX=1
+Draw a moving character-matrix background.
+.SH LOGGING
+Logging is off unless
+.B FBLOGIN_DEBUG=1
+or
+.B \-\-debug
+is given.
+With a forced log file (\fB\-\-log\-file\fR or \fBFBLOGIN_LOG_FILE\fR) every
+message goes there.
+Otherwise messages go to
+.IR /tmp/fblogin\- PID .log
+until a user name is entered, then to
+.I ~/.fblogin.log
+(or
+.IR /tmp/fblogin\- USER .log
+if that fails), owned by that user with mode 0600.
+These files are opened without following symbolic links and are refused if
+they are hard links or belong to another user.
+Debug logs record user names and PAM messages, never the password or its
+length.
 .SH FILES
 .TP
-\fB/etc/pam.d/fblogin\fR
-A PAM configuration file must be provided to allow fblogin to use PAM for authentication.
+.I /dev/fb0
+Framebuffer device.
 .TP
-\fB/dev/fb0\fR
-The Linux framebuffer device which fblogin uses for rendering.
+.I /etc/pam.d/fblogin
+PAM stack used for the greeter and user sessions (shipped as
+.IR system/pamd/fblogin ).
 .TP
-\fB/usr/bin/fprintd-list\fR and \fB/usr/bin/fprintd-verify\fR
-Utilities used for fingerprint enrollment detection and verification.
-
-.SH SEE ALSO
-.BR pam(3),
-.BR pam_appl(3),
-.BR fprintd(1),
-.BR termios(3),
-.BR mmap(2),
-.BR ioctl(2),
-.BR systemd-getty@.service(5)
-
-.SH DESCRIPTION OF SYSTEM CALLS AND LIBRARIES
-fblogin makes extensive use of Unix system calls and standard C library functions. It uses:
-.IP "- mmap(2)"
-To map the frame buffer memory.
-.IP "- ioctl(2)"
-To query and update display parameters.
-.IP "- termios(3)"
-To manipulate terminal I/O modes for raw input.
-.IP "- fork(2) and execv(3)"
-To launch fingerprint verification processes and to eventually switch user sessions.
-.IP "- PAM (pam_start, pam_authenticate, pam_acct_mgmt)"
-For secure authentication.
-.P
-These calls are integrated in a manner that respects both the traditional Unix philosophy and modern
-systemd-based session management.
-
+.I /etc/issue.fblogin
+Banner read by
+.B pam_issue
+in the shipped PAM stack.
+.TP
+.I /etc/systemd/system/fblogin@.service
+systemd unit; enable it as
+.BR fblogin@tty1.service .
+.TP
+.I /var/log/fblogin/fblogin.log
+Log file named by the shipped unit.
+.SH EXIT STATUS
+0 after SIGTERM, 1 on a startup error, 2 when started inside an existing
+user session.
 .SH BUGS
-While fblogin has been tested on several systems, differences in hardware and driver implementations
-(e.g., fbdev vs. DRM/KMS) may result in unpredictable behavior on some platforms. Users are advised
-to test thoroughly before deploying fblogin as a replacement for the standard login.
-
-.SH AUTHOR ACKNOWLEDGEMENTS
-(Author information omitted; see README for acknowledgements regarding open‑source components such as
-the 8×8 bitmap font.)
-
+Only the legacy fbdev interface is supported (no DRM/KMS), at 16 or 32 bits
+per pixel.
+The layout uses fixed positions, and long input is clipped by the input
+boxes.
+.SH SEE ALSO
+.BR login (1),
+.BR pam (8),
+.BR pam_fprintd (8),
+.BR pam_systemd (8),
+.BR systemd\-logind.service (8),
+.BR agetty (8)
 .SH COPYRIGHT
 This manual page is distributed in the public domain.
-
